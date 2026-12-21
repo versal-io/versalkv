@@ -1212,3 +1212,132 @@ fn check_aof_timestamp_zero_checks_without_truncating() {
     assert!(!stdout.contains("Truncate nothing"));
     assert!(output.stderr.is_empty());
 }
+
+fn merge_test_rdb(records: &[(&[u8], &[u8])]) -> Vec<u8> {
+    use versal::foundation::io::persistence::{crc64, save_len, save_string};
+
+    let mut data = b"VALKEY081".to_vec();
+    data.push(254);
+    save_len(&mut data, 0);
+    for (key, value) in records {
+        data.push(0);
+        save_string(&mut data, key);
+        save_string(&mut data, value);
+    }
+    data.push(255);
+    let checksum = crc64(0, &data);
+    data.extend_from_slice(&checksum.to_le_bytes());
+    data
+}
+
+#[test]
+fn check_rdb_merge_help_documents_shared_slots_and_conflict_modes() {
+    let output = Command::new(env!("CARGO_BIN_EXE_versal-check-rdb"))
+        .args(["merge", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    for expected in [
+        "merge --output",
+        "--slots <ranges>",
+        "--source <rdb>",
+        "--on-conflict <mode>",
+        "All sources share the same slot ranges.",
+        "error (default)",
+        "first:",
+        "last:",
+    ] {
+        assert!(stdout.contains(expected), "missing help text: {expected}");
+    }
+}
+
+#[test]
+fn check_rdb_merge_cli_uses_shared_slots_and_explicit_conflict_policy() {
+    let directory = TempDir::new();
+    let first = directory.path().join("first.rdb");
+    let second = directory.path().join("second.rdb");
+    let output_path = directory.path().join("merged.rdb");
+    fs::write(&first, merge_test_rdb(&[(b"shared", b"first")])).unwrap();
+    fs::write(&second, merge_test_rdb(&[(b"shared", b"last")])).unwrap();
+    let slots = versal::key_hash_slot(b"shared").to_string();
+
+    let rejected = Command::new(env!("CARGO_BIN_EXE_versal-check-rdb"))
+        .args(["merge", "--output"])
+        .arg(&output_path)
+        .args(["--slots", &slots, "--source"])
+        .arg(&first)
+        .arg("--source")
+        .arg(&second)
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(rejected.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("Conflicting records"));
+    assert!(!output_path.exists());
+
+    let merged = Command::new(env!("CARGO_BIN_EXE_versal-check-rdb"))
+        .args(["merge", "--output"])
+        .arg(&output_path)
+        .args(["--slots", &slots, "--source"])
+        .arg(&first)
+        .arg("--source")
+        .arg(&second)
+        .args(["--on-conflict", "last"])
+        .output()
+        .unwrap();
+    assert!(
+        merged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&merged.stderr)
+    );
+    assert!(merged.stderr.is_empty());
+    let stdout = String::from_utf8(merged.stdout).unwrap();
+    assert!(stdout.contains("Merged 2 source(s) into"));
+    assert!(stdout.contains("[source]"));
+    assert!(stdout.contains("selected 1"));
+    assert!(stdout
+        .contains("[merge] selected=2, output=1, identical_duplicates=0, resolved_conflicts=1"));
+
+    let checked = Command::new(env!("CARGO_BIN_EXE_versal-check-rdb"))
+        .arg(&output_path)
+        .output()
+        .unwrap();
+    assert!(checked.status.success());
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("RDB looks OK"));
+
+    let rerun = Command::new(env!("CARGO_BIN_EXE_versal-check-rdb"))
+        .args(["merge", "--output"])
+        .arg(&output_path)
+        .args(["--slots", &slots, "--source"])
+        .arg(&first)
+        .args(["--on-conflict", "first"])
+        .output()
+        .unwrap();
+    assert_eq!(rerun.status.code(), Some(1));
+    assert!(rerun.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rerun.stderr).contains("already exists"));
+}
+
+#[test]
+fn check_rdb_merge_cli_rejects_invalid_slot_ranges_before_reading_sources() {
+    let directory = TempDir::new();
+    let missing = directory.path().join("missing.rdb");
+    let output_path = directory.path().join("merged.rdb");
+    for slots in ["", "16384", "2-1", "1-2-3", "0,"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_versal-check-rdb"))
+            .args(["merge", "--output"])
+            .arg(&output_path)
+            .args(["--slots", slots, "--source"])
+            .arg(&missing)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{slots:?}");
+        assert!(output.stdout.is_empty(), "{slots:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("Invalid slots"), "{slots:?}: {stderr}");
+        assert!(!stderr.contains("Cannot open file"), "{slots:?}: {stderr}");
+        assert!(!output_path.exists());
+    }
+}

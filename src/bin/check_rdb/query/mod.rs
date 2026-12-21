@@ -114,7 +114,10 @@ impl Query {
                     value: MetadataValue::Bytes(value),
                 })
             }
-            ScanEvent::Aux { .. } => Ok(()),
+            ScanEvent::Aux { .. }
+            | ScanEvent::Function
+            | ScanEvent::ModuleAux
+            | ScanEvent::SlotImport => Ok(()),
         }
     }
 

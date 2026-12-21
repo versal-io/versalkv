@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use check::{scan_rdb, RdbCheckFailure, RdbCheckReport, RdbNotice};
-use cli::{parse_args, RdbCheckOptions, RdbCliAction};
+use cli::{parse_args, RdbCheckOptions, RdbCliAction, RdbMergeOptions};
 use constants::RDB_VERSION;
 use state::{print_info, rdb_check_error, write_stats};
 use std::fs;
@@ -13,6 +13,7 @@ use std::process::ExitCode;
 mod check;
 mod cli;
 mod constants;
+mod merge;
 mod query;
 mod query_cli;
 mod record;
@@ -22,6 +23,8 @@ fn print_usage(program: &str) {
     eprintln!(
         "Usage: {program} <rdb-file> [--sql <query> | --sql-file <file>] \
          [--format table|info|csv|tsv] [--stats] [--output <file>]\n\
+         {program} merge --output <file> --slots <ranges> --source <rdb> \
+         [--source <rdb> ...] [--on-conflict error|first|last]\n\
          Try '{program} --help' for more information."
     );
 }
@@ -31,6 +34,7 @@ fn print_help(program: &str) {
         r#"Valkey-compatible RDB file integrity checker.
 
 Usage: {program} <rdb-file> [options]
+       {program} merge --output <file> --slots <ranges> --source <rdb> [options]
        {program} --help
        {program} --version
 
@@ -167,6 +171,28 @@ Field notes:
   Content lengths exclude encoding headers, expiration times, and container overhead.
   NULL is displayed as an empty cell; add IS NULL to distinguish it from empty text.
 
+Merge:
+  Merge the selected slot-contained key records from every source RDB into one
+  new RDB. All sources share the same slot ranges.
+  --output <file>    Required new output path; existing files are never replaced.
+                     It must differ from every source file.
+  --slots <ranges>   Shared comma-separated slot ranges, each N or A-B inclusive,
+                     with 0 <= A <= B <= 16383. Overlaps within the list are merged.
+  --source <rdb>     Input RDB file; repeat for multiple sources (order matters).
+                     Plain and streaming-compressed inputs are supported.
+  --on-conflict <mode>
+                     Same (db, key) records across all sources are compared by
+                     complete raw record bytes. Identical records are collapsed.
+                     error (default): fail on any difference.
+                     first: keep the first source/record in command-line order.
+                     last: keep the last source/record in command-line order.
+  All source records, including unselected records, are fully validated.
+  Selected records are copied byte-for-byte with TTL and object encoding.
+  Source AUX metadata is not copied; output uses current RDB version and CRC64.
+  FUNCTION libraries, MODULE AUX, SLOT_IMPORT, and unsupported object types fail.
+  Output records are ordered by database id and key bytes and published atomically.
+  Exit status follows check mode: 0 on success, 1 on any failure.
+
 Exit status:
   0                  Help, version, or a successful check.
   1                  Invalid arguments, check failure, or file I/O failure."#
@@ -184,11 +210,56 @@ fn run(args: &[String], program: &str) -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(RdbCliAction::Check(options)) => run_check(&options),
+        Ok(RdbCliAction::Merge(options)) => run_merge(&options),
         Err(_) => {
             print_usage(program);
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_merge(options: &RdbMergeOptions) -> ExitCode {
+    match merge::execute(options) {
+        Ok(summary) => {
+            print_merge_summary(options, &summary);
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_merge_summary(options: &RdbMergeOptions, summary: &merge::MergeSummary) {
+    println!(
+        "Merged {} source(s) into {}: {} keys, {} bytes",
+        summary.sources.len(),
+        options.output.display(),
+        summary.output_records,
+        summary.output_bytes
+    );
+    for source in &summary.sources {
+        println!(
+            "[source] {}: scanned {}, selected {}",
+            source.path.display(),
+            source.scanned,
+            source.selected
+        );
+    }
+    for database in &summary.databases {
+        println!(
+            "[db {}] keys={}, expires={}",
+            database.db, database.keys, database.expires
+        );
+    }
+    println!(
+        "[merge] selected={}, output={}, identical_duplicates={}, resolved_conflicts={}",
+        summary.selected_records,
+        summary.output_records,
+        summary.identical_duplicates,
+        summary.resolved_conflicts
+    );
 }
 
 fn run_check(options: &RdbCheckOptions) -> ExitCode {

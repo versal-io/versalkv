@@ -14,6 +14,7 @@ cfg_if::cfg_if! {
     if #[cfg(not(feature = "wasm"))] {
         mod server;
 
+        pub use engine::distributed::cluster::node::key_hash_slot;
         pub use engine::distributed::cluster::{
             AdvertisedEndpoint, ClientTransport, ClusterDebugSnapshot, ClusterEndpoints,
             ClusterHealth, ClusterNodeHealth, ClusterNodeRole, ClusterProjection,

@@ -1,7 +1,8 @@
 # versal-check-rdb
 
 `versal-check-rdb` validates Valkey-compatible RDB files, reports key counts,
-and runs read-only SQL queries over decoded key records and file metadata.
+runs read-only SQL queries over decoded key records and file metadata, and
+merges slot-selected records from multiple sources into a new RDB.
 SQL queries do not modify the input RDB or provide SQL updates, deletion, or
 RDB export.
 
@@ -386,6 +387,56 @@ WHERE key IS NULL;
 In CSV, JSON occupies one quoted cell. Parse the CSV first, then parse that
 cell as JSON. TSV and terminal tables additionally escape backslashes and
 control characters; undo those escapes before parsing JSON.
+
+## Merging sources by shared slot ranges
+
+`merge` assembles one new RDB from multiple source RDBs. Every source shares
+the same set of slot ranges:
+
+```bash
+target/debug/versal-check-rdb merge --output merged.rdb \
+  --slots 0-5460,10923-16383 \
+  --source node-a.rdb \
+  --source node-b.rdb \
+  [--on-conflict error|first|last]
+```
+
+| Option | Behavior |
+|---|---|
+| `--output <file>` | Required new output path. Existing files are never replaced, and the path must differ from every source. |
+| `--slots <ranges>` | Shared comma-separated slot ranges. Each item is `N` or `A-B`, inclusive, with `0 <= A <= B <= 16383`. Overlapping ranges are merged into one set. |
+| `--source <rdb>` | Source RDB file. Repeat for multiple sources; command-line order is used by `first` and `last`. |
+| `--on-conflict <mode>` | `error` (default), `first`, or `last` for different records with the same `(db, key)`. |
+
+Slot selection uses cluster hash-slot rules, including hash tags, and applies
+to every database in every source. Database IDs are preserved. All records in
+all sources, including unselected records, are fully validated; plain and
+streaming-compressed inputs are accepted. Unsupported versions, malformed
+files, module objects, `FUNCTION2` libraries, `MODULE_AUX`, and `SLOT_IMPORT`
+records fail the merge without publishing an output file.
+
+Selected key records are copied byte-for-byte, preserving their original object
+encoding, TTL metadata, IDLE/FREQ prefixes, hash-field expiration metadata, and
+stream payloads. Expired keys are retained rather than filtered by wall-clock
+time. Records are grouped by database ID and ordered by raw key bytes. Each
+non-empty database gets recomputed `SELECTDB` and `RESIZEDB` entries. Source AUX
+metadata is discarded; the output has the current `VALKEY` RDB header, CRC64
+checksum, and generated `valkey-ver`, `redis-bits`, and `ctime` AUX fields.
+
+Records with the same `(db, key)` are compared using their complete raw record
+bytes, including TTL and IDLE/FREQ prefixes. Byte-identical records are
+collapsed into one. Different records are an error by default; `first` keeps
+the earliest source and record order, while `last` keeps the latest. A key that
+matches no shared slot is dropped. An empty selection still produces a valid
+empty RDB.
+
+Selected records are spooled to temporary files beside the output, sorted and
+merged by `(db, key)` using bounded external sort runs, then written to a
+temporary RDB. The temporary workspace is always removed, and the output is
+published atomically only after validation and flushing succeed. Progress
+statistics are printed to stdout only on success; failures go to stderr and
+return exit status 1. The output is a standard unencapsulated RDB; VCS
+streaming compression is not added to the output envelope.
 
 ## Output, errors, and resource limits
 

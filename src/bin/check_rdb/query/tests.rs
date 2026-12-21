@@ -14,6 +14,7 @@ fn record<'a>(key: &'a [u8], value: &'a Robj, id: u64) -> RdbRecord<'a> {
         rdb_bytes: 20,
         key_bytes: key.len() as u64,
         value_bytes: 12,
+        raw: &[],
     }
 }
 

@@ -1,5 +1,8 @@
 use crate::check::{scan_rdb, scan_rdb_at, visit_rdb_at, RdbCheckPhase};
-use crate::cli::{parse_args, RdbCheckOptions, RdbCliAction, RdbCliError, RdbOutputFormat};
+use crate::cli::{
+    parse_args, RdbCheckOptions, RdbCliAction, RdbCliError, RdbMergeConflict, RdbMergeOptions,
+    RdbOutputFormat,
+};
 use crate::state::STATS_TYPE_NAMES;
 use std::path::PathBuf;
 use versal::foundation::io::persistence::codec::types::crc64;
@@ -311,6 +314,100 @@ fn rejects_missing_rdb_option_values() {
         parse_args(&["dump.rdb".into(), "--output".into()]),
         Err(RdbCliError::Usage)
     );
+}
+
+#[test]
+fn parses_merge_subcommand_with_shared_slots_and_conflict_policy() {
+    assert_eq!(
+        parse_args(&[
+            "merge".into(),
+            "--output".into(),
+            "merged.rdb".into(),
+            "--slots".into(),
+            "0-2,5".into(),
+            "--source".into(),
+            "first.rdb".into(),
+            "--source".into(),
+            "second.rdb".into(),
+            "--on-conflict".into(),
+            "last".into(),
+        ]),
+        Ok(RdbCliAction::Merge(RdbMergeOptions {
+            output: PathBuf::from("merged.rdb"),
+            slots: "0-2,5".into(),
+            sources: vec![PathBuf::from("first.rdb"), PathBuf::from("second.rdb")],
+            on_conflict: RdbMergeConflict::Last,
+        }))
+    );
+    assert_eq!(
+        parse_args(&[
+            "merge".into(),
+            "--output".into(),
+            "merged.rdb".into(),
+            "--slots".into(),
+            "0".into(),
+            "--source".into(),
+            "first.rdb".into(),
+        ]),
+        Ok(RdbCliAction::Merge(RdbMergeOptions {
+            output: PathBuf::from("merged.rdb"),
+            slots: "0".into(),
+            sources: vec![PathBuf::from("first.rdb")],
+            on_conflict: RdbMergeConflict::Error,
+        }))
+    );
+    assert_eq!(
+        parse_args(&["merge".into(), "--help".into()]),
+        Ok(RdbCliAction::Help)
+    );
+}
+
+#[test]
+fn rejects_invalid_merge_subcommand_arguments() {
+    for args in [
+        vec!["merge"],
+        vec!["merge", "--output", "out.rdb", "--slots", "0", "extra"],
+        vec!["merge", "--output", "out.rdb", "--source", "a.rdb"],
+        vec!["merge", "--slots", "0", "--source", "a.rdb"],
+        vec!["merge", "--output", "out.rdb", "--slots", "0"],
+        vec![
+            "merge", "--output", "out.rdb", "--slots", "0", "--slots", "1", "--source", "a.rdb",
+        ],
+        vec![
+            "merge",
+            "--output",
+            "out.rdb",
+            "--slots",
+            "0",
+            "--source",
+            "a.rdb",
+            "--on-conflict",
+            "unknown",
+        ],
+        vec![
+            "merge",
+            "--output",
+            "out.rdb",
+            "--slots",
+            "0",
+            "--source",
+            "a.rdb",
+            "--on-conflict",
+            "first",
+            "--on-conflict",
+            "last",
+        ],
+        vec!["merge", "--output", "--slots", "0", "--source", "a.rdb"],
+        vec![
+            "merge", "--output", "out.rdb", "--source", "a.rdb", "--slots",
+        ],
+    ] {
+        assert_eq!(
+            parse_args(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>()),
+            Err(RdbCliError::Usage),
+            "{args:?}"
+        );
+    }
 }
 
 fn slot_import_rdb(count: u64, ranges: &[(u64, u64)]) -> Vec<u8> {

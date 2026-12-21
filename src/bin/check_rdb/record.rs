@@ -13,6 +13,8 @@ pub struct RdbRecord<'a> {
     pub rdb_bytes: u64,
     pub key_bytes: u64,
     pub value_bytes: u64,
+    /// Complete original record bytes, including metadata prefixes and object payload.
+    pub raw: &'a [u8],
 }
 
 #[cfg(test)]
@@ -21,6 +23,9 @@ pub type RecordVisitor<'a> = dyn FnMut(&RdbRecord<'_>) -> Result<(), String> + '
 pub enum ScanEvent<'a> {
     Record(RdbRecord<'a>),
     Aux { key: &'a [u8], value: &'a [u8] },
+    Function,
+    ModuleAux,
+    SlotImport,
 }
 
 pub type ScanVisitor<'a> = dyn FnMut(ScanEvent<'_>) -> Result<(), String> + 'a;
