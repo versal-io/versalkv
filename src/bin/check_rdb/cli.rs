@@ -23,11 +23,38 @@ pub struct RdbCheckOptions {
     pub sql: Option<RdbSqlInput>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RdbMergeConflict {
+    Error,
+    First,
+    Last,
+}
+
+impl RdbMergeConflict {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "error" => Some(Self::Error),
+            "first" => Some(Self::First),
+            "last" => Some(Self::Last),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RdbMergeOptions {
+    pub output: PathBuf,
+    pub slots: String,
+    pub sources: Vec<PathBuf>,
+    pub on_conflict: RdbMergeConflict,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RdbCliAction {
     Help,
     Version,
     Check(RdbCheckOptions),
+    Merge(RdbMergeOptions),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,8 +66,77 @@ pub fn parse_args(args: &[String]) -> Result<RdbCliAction, RdbCliError> {
     if matches!(args.first().map(String::as_str), Some("-v" | "--version")) {
         return Ok(RdbCliAction::Version);
     }
+    if matches!(args.first().map(String::as_str), Some("merge")) {
+        return parse_merge_args(&args[1..]);
+    }
     let mut parser = OptionParser::new(args);
     parser.parse()
+}
+
+fn parse_merge_args(args: &[String]) -> Result<RdbCliAction, RdbCliError> {
+    let mut output = None;
+    let mut slots = None;
+    let mut sources = Vec::new();
+    let mut on_conflict = RdbMergeConflict::Error;
+    let mut conflict_set = false;
+    let mut index = 0;
+    while let Some(argument) = args.get(index) {
+        match argument.as_str() {
+            "-h" | "--help" => return Ok(RdbCliAction::Help),
+            "--output" => {
+                index += 1;
+                let value = merge_value(args, index)?;
+                if output.replace(PathBuf::from(value)).is_some() {
+                    return Err(RdbCliError::Usage);
+                }
+            }
+            "--slots" => {
+                index += 1;
+                let value = merge_value(args, index)?;
+                if slots.replace(value.clone()).is_some() {
+                    return Err(RdbCliError::Usage);
+                }
+            }
+            "--source" => {
+                index += 1;
+                let value = merge_value(args, index)?;
+                sources.push(PathBuf::from(value));
+            }
+            "--on-conflict" => {
+                index += 1;
+                let value = merge_value(args, index)?;
+                if conflict_set {
+                    return Err(RdbCliError::Usage);
+                }
+                on_conflict = RdbMergeConflict::parse(value).ok_or(RdbCliError::Usage)?;
+                conflict_set = true;
+            }
+            _ => return Err(RdbCliError::Usage),
+        }
+        index += 1;
+    }
+    if sources.is_empty() {
+        return Err(RdbCliError::Usage);
+    }
+    let output = output.ok_or(RdbCliError::Usage)?;
+    let slots = slots.ok_or(RdbCliError::Usage)?;
+    Ok(RdbCliAction::Merge(RdbMergeOptions {
+        output,
+        slots,
+        sources,
+        on_conflict,
+    }))
+}
+
+fn merge_value(args: &[String], index: usize) -> Result<&String, RdbCliError> {
+    let value = args.get(index).ok_or(RdbCliError::Usage)?;
+    if matches!(
+        value.as_str(),
+        "-h" | "--help" | "--output" | "--slots" | "--source" | "--on-conflict"
+    ) {
+        return Err(RdbCliError::Usage);
+    }
+    Ok(value)
 }
 
 struct OptionParser<'a> {

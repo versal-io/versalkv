@@ -104,7 +104,7 @@ pub fn visit_rdb_at<'v>(
         now_ms,
         Some(&mut |event| match event {
             ScanEvent::Record(record) => visitor(&record),
-            ScanEvent::Aux { .. } => Ok(()),
+            _ => Ok(()),
         }),
     )
 }
@@ -468,6 +468,7 @@ impl<'a, 'v> RdbScanner<'a, 'v> {
                         );
                     }
                 }
+                self.emit(ScanEvent::SlotImport)?;
             }
             _ => return Ok(false),
         }
@@ -506,6 +507,7 @@ impl<'a, 'v> RdbScanner<'a, 'v> {
                     "Unexpected EOF reading function library",
                 )?;
                 self.state.functions += 1;
+                self.emit(ScanEvent::Function)?;
             }
             _ => return Ok(false),
         }
@@ -518,16 +520,10 @@ impl<'a, 'v> RdbScanner<'a, 'v> {
         if key.eq_ignore_ascii_case(b"lua") {
             self.state.lua_scripts += 1;
         }
-        if let Some(visitor) = self.visitor.as_mut() {
-            visitor(ScanEvent::Aux {
-                key: &key,
-                value: &value,
-            })
-            .map_err(|message| ScanIssue {
-                phase: RdbCheckPhase::Query,
-                message,
-            })?;
-        }
+        self.emit(ScanEvent::Aux {
+            key: &key,
+            value: &value,
+        })?;
         // SQL visitors consume AUX directly and do not use integrity-check notices.
         if self.mode == ScanMode::Check {
             self.notice(format!(
@@ -549,6 +545,7 @@ impl<'a, 'v> RdbScanner<'a, 'v> {
             RdbCheckPhase::ReadModuleAux,
             "Unexpected EOF reading MODULE AUX value",
         )?;
+        self.emit(ScanEvent::ModuleAux)?;
         Ok(())
     }
 
@@ -570,6 +567,7 @@ impl<'a, 'v> RdbScanner<'a, 'v> {
                 ),
             )
         })?;
+        let raw = &self.data[record_start..self.pos];
         if let Some(visitor) = self.visitor.as_mut() {
             let record = RdbRecord {
                 record_id: self.state.keys,
@@ -583,6 +581,7 @@ impl<'a, 'v> RdbScanner<'a, 'v> {
                 rdb_bytes: (prefix_bytes + 1 + self.pos - key_start) as u64,
                 key_bytes: (value_start - key_start) as u64,
                 value_bytes: (self.pos - value_start) as u64,
+                raw,
             };
             visitor(ScanEvent::Record(record)).map_err(|message| ScanIssue {
                 phase: RdbCheckPhase::Query,
@@ -681,6 +680,16 @@ impl<'a, 'v> RdbScanner<'a, 'v> {
 
     fn load_string(&mut self, phase: RdbCheckPhase, message: &str) -> Result<Vec<u8>, ScanIssue> {
         decoder::load_string(self.data, &mut self.pos).ok_or_else(|| self.issue(phase, message))
+    }
+
+    fn emit(&mut self, event: ScanEvent<'_>) -> Result<(), ScanIssue> {
+        if let Some(visitor) = self.visitor.as_mut() {
+            visitor(event).map_err(|message| ScanIssue {
+                phase: RdbCheckPhase::Query,
+                message,
+            })?;
+        }
+        Ok(())
     }
 
     fn notice(&mut self, message: impl Into<String>) {
